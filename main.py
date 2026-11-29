@@ -52,13 +52,15 @@ from models import (
     ProductDetailResponse, ProductHealthAnalysisResponse,
     ProductCompareItem, ProductCompareIdsRequest, ProductMultiCompareResponse,
     AdminAddProductRequest,
-    ReferralRecord, UserSyncBackup, FeedbackItem, ProductSubmission, ProductReport,
+    ReferralRecord, UserSyncBackup, FeedbackItem, ProductSubmission, ProductReport, ProductCorrection,
     ReferralInfoResponse, ApplyReferralRequest, ApplyReferralResponse,
     CloudSyncBackupRequest, CloudSyncBackupResponse, CloudSyncRestoreResponse,
     SubmitFeedbackRequest, SubmitFeedbackResponse,
     SubmitProductLabelRequest, SubmitProductLabelResponse,
     ReportProductRequest, ReportProductResponse,
-    AdminModerationItem, AdminModerationListResponse
+    AdminModerationItem, AdminModerationListResponse,
+    FieldCorrectionRequest, FieldCorrectionResponse,
+    AdminCorrectionItem, AdminCorrectionListResponse, CorrectionStatsResponse
 )
 from product_search_service import product_search_service
 from subscription_service import verify_google_play_subscription, hash_purchase_token
@@ -80,9 +82,11 @@ from email_service import (
     send_verification_email,
     send_welcome_email,
     get_welcome_email_html,
+    is_email_configured,
     is_smtp_configured,
     VERIFICATION_CODE_EXPIRE_MINUTES,
-    VERIFICATION_RESEND_COOLDOWN_SECONDS
+    VERIFICATION_RESEND_COOLDOWN_SECONDS,
+    mask_email
 )
 from cloudinary_service import (
     CloudinaryNotConfiguredError,
@@ -517,55 +521,25 @@ def health_check(db: MongoStore = Depends(get_db)):
     )
 
 @app.get("/debug/email-status", tags=["Health"])
-def debug_email_status(to_email: str = "nemisharma9257@gmail.com"):
-    import os, socket, smtplib, ssl
-    from email_service import _dispatch_email, get_smtp_config
-
-    host, _, user, pw, sender, _, _ = get_smtp_config()
-
-    # Test raw socket to 465
-    sock465_err = None
-    try:
-        s465 = socket.create_connection(("smtp.gmail.com", 465), timeout=5)
-        s465.close()
-    except Exception as e:
-        sock465_err = str(e)
-
-    # Test raw socket to 587
-    sock587_err = None
-    try:
-        s587 = socket.create_connection(("smtp.gmail.com", 587), timeout=5)
-        s587.close()
-    except Exception as e:
-        sock587_err = str(e)
-
-    # Test SMTPS login
-    smtp_err = None
-    if not sock465_err:
-        try:
-            ctx = ssl.create_default_context()
-            with smtplib.SMTP_SSL("smtp.gmail.com", 465, context=ctx, timeout=8) as s:
-                s.login(user, pw)
-        except Exception as e:
-            smtp_err = str(e)
-
-    ok, err = _dispatch_email(
-        to_email=to_email,
-        subject="SafeBite Live OTP Delivery Test",
-        plain_text="Live OTP test from SafeBite backend.",
-        html_content="<b>Live OTP test from SafeBite backend.</b>",
-        log_tag="DebugEmail"
+def debug_email_status():
+    """Diagnostic check for transactional email configuration."""
+    from email_service import (
+        is_email_configured,
+        EMAIL_PROVIDER_NAME,
+        EMAIL_FROM,
+        EMAIL_REPLY_TO,
+        APP_URL,
+        EMAIL_DAILY_CAP,
+        EMAIL_ENABLED
     )
-
     return {
-        "target_email": to_email,
-        "sock465_accessible": sock465_err is None,
-        "sock465_error": sock465_err,
-        "sock587_accessible": sock587_err is None,
-        "sock587_error": sock587_err,
-        "smtp_login_error": smtp_err,
-        "dispatch_success": ok,
-        "dispatch_error": err
+        "status": "configured" if is_email_configured() else "unconfigured",
+        "email_enabled": EMAIL_ENABLED,
+        "provider": EMAIL_PROVIDER_NAME,
+        "from": EMAIL_FROM,
+        "reply_to": EMAIL_REPLY_TO,
+        "app_url": APP_URL,
+        "daily_cap": EMAIL_DAILY_CAP
     }
 
 # ============================================================================
@@ -576,7 +550,7 @@ def debug_email_status(to_email: str = "nemisharma9257@gmail.com"):
 # User Authentication & Profile
 # ============================================================================
 
-def _handle_resend_verification(email: str, db: MongoStore) -> ResendVerificationResponse:
+def _handle_resend_verification(email: str, db: MongoStore, client_ip: Optional[str] = None) -> ResendVerificationResponse:
     clean_email = email.strip().lower()
     if not is_valid_email_format(clean_email):
         raise HTTPException(status_code=400, detail="Please enter a valid email address.")
@@ -631,13 +605,24 @@ def _handle_resend_verification(email: str, db: MongoStore) -> ResendVerificatio
         "expires_at": time.time() + (VERIFICATION_CODE_EXPIRE_MINUTES * 60)
     }
 
-    ok, err = send_verification_email(to_email=clean_email, verification_code=code, username=user.username)
-    logger.info(f"Verification code regenerated for {clean_email}, dispatched={ok}, err={err}")
+    # Dispatch email in background thread so HTTP response is instant
+    threading.Thread(
+        target=send_verification_email,
+        kwargs={
+            "to_email": clean_email,
+            "verification_code": code,
+            "username": user.username,
+            "client_ip": client_ip
+        },
+        daemon=True
+    ).start()
+    logger.info(f"Verification code dispatch initiated for {mask_email(clean_email)}")
 
+    is_dev = not (os.getenv("ENVIRONMENT", "").lower() in ("prod", "production") or os.getenv("PRODUCTION", "").lower() in ("1", "true"))
     return ResendVerificationResponse(
         status="success",
         message="A new verification code has been sent to your email.",
-        demo_code=code
+        demo_code=code if is_dev else None
     )
 
 def _handle_verify_email(email: str, code: str, db: MongoStore) -> VerifyEmailResponse:
@@ -734,7 +719,7 @@ def _handle_verify_email(email: str, code: str, db: MongoStore) -> VerifyEmailRe
     )
 
 @app.post("/register", response_model=AuthResponse, tags=["Auth"])
-def register(request: RegisterRequest, db: MongoStore = Depends(get_db)):
+def register(request: RegisterRequest, raw_request: Request, db: MongoStore = Depends(get_db)):
     raw_name = (request.username or request.name or "").strip()
     if len(raw_name) < 3:
         raise HTTPException(status_code=400, detail="Name/username must be at least 3 characters.")
@@ -790,9 +775,19 @@ def register(request: RegisterRequest, db: MongoStore = Depends(get_db)):
         "expires_at": time.time() + (VERIFICATION_CODE_EXPIRE_MINUTES * 60)
     }
 
-    # Dispatch email
-    ok, err = send_verification_email(to_email=clean_email, verification_code=code, username=user.username)
-    logger.info(f"Verification code sent to {clean_email} for registration, dispatched={ok}, err={err}")
+    # Dispatch email in background thread so HTTP response is instant
+    client_ip = raw_request.client.host if raw_request.client else None
+    threading.Thread(
+        target=send_verification_email,
+        kwargs={
+            "to_email": clean_email,
+            "verification_code": code,
+            "username": user.username,
+            "client_ip": client_ip
+        },
+        daemon=True
+    ).start()
+    logger.info(f"Verification code dispatch initiated for registration to {mask_email(clean_email)}")
 
     return AuthResponse(
         status="success",
@@ -820,12 +815,14 @@ def verify_code_endpoint(request: VerifyCodeRequest, db: MongoStore = Depends(ge
     )
 
 @app.post("/resend-verification", response_model=ResendVerificationResponse, tags=["Auth"])
-def resend_verification_endpoint(request: ResendVerificationRequest, db: MongoStore = Depends(get_db)):
-    return _handle_resend_verification(request.email, db)
+def resend_verification_endpoint(request: ResendVerificationRequest, raw_request: Request, db: MongoStore = Depends(get_db)):
+    client_ip = raw_request.client.host if raw_request.client else None
+    return _handle_resend_verification(request.email, db, client_ip=client_ip)
 
 @app.post("/auth/send-verification", response_model=SendVerificationResponse, tags=["Auth"])
-def send_verification_endpoint(request: SendVerificationRequest, db: MongoStore = Depends(get_db)):
-    resp = _handle_resend_verification(request.email, db)
+def send_verification_endpoint(request: SendVerificationRequest, raw_request: Request, db: MongoStore = Depends(get_db)):
+    client_ip = raw_request.client.host if raw_request.client else None
+    resp = _handle_resend_verification(request.email, db, client_ip=client_ip)
     return SendVerificationResponse(
         status=resp.status,
         message=resp.message,
@@ -4002,6 +3999,191 @@ def approve_product_submission(
     db.update(item)
 
     return SimpleStatusResponse(status="success", message=f"Submission {submission_id} approved for community database.")
+
+
+# ============================================================================
+# FIELD-LEVEL INCORRECT DATA REPORTING & COMMUNITY VERIFICATION (Item 10)
+# ============================================================================
+
+FIELD_CORRECTION_STATS: Dict[str, int] = defaultdict(int)
+
+def validate_field_sanity(field_name: str, new_val_str: str) -> bool:
+    """Runs sanity checks on numeric and textual food values."""
+    f = field_name.strip().lower()
+    val = new_val_str.strip()
+    if not val:
+        return False
+    try:
+        if f in ("calories", "energy", "kcal"):
+            num = float(val)
+            return 0 <= num <= 2000
+        if f in ("protein", "fat", "total_fat", "saturated_fat", "trans_fat", "carbs", "carbohydrates", "sugar", "total_sugar", "added_sugar", "fiber"):
+            num = float(val)
+            return 0 <= num <= 100
+        if f in ("sodium", "salt"):
+            num = float(val)
+            return 0 <= num <= 60000
+    except ValueError:
+        if f not in ("category", "ingredients", "allergens", "product_name", "serving_size"):
+            return False
+    if f == "category":
+        return len(val) >= 2
+    if f == "ingredients":
+        return len(val) >= 3
+    return True
+
+
+@app.post("/api/products/correct-field", response_model=FieldCorrectionResponse, tags=["Community Database"])
+def correct_product_field(
+    request: FieldCorrectionRequest,
+    req_obj: Request,
+    current_user: Optional[User] = Depends(get_current_user_optional),
+    db: MongoStore = Depends(get_db)
+):
+    """
+    Submits a field-level correction for a product (e.g. wrong sugar, calories, or category).
+    Validates sanity checks and evaluates if >= 3 independent users have confirmed matching values.
+    """
+    pid = (request.product_id or "").strip()
+    field_name = (request.field or "").strip().lower()
+    new_val = (request.new_value or "").strip()
+    if not pid or not field_name or not new_val:
+        raise HTTPException(status_code=400, detail="Product ID, field, and new value are required.")
+
+    # Anonymous user identifier (no PII stored, consent-based)
+    raw_ident = f"user_{current_user.id}" if current_user else f"ip_{req_obj.client.host if req_obj.client else 'anon'}"
+    user_hash = hashlib.sha256(raw_ident.encode()).hexdigest()[:16]
+
+    # Track anonymous per-field correction counts if consent is provided
+    if request.consent_to_analytics:
+        FIELD_CORRECTION_STATS[field_name] += 1
+
+    # Sanity checks
+    is_sane = validate_field_sanity(field_name, new_val)
+
+    # Save optional photo if provided
+    photo_path = None
+    if request.photo_base64:
+        try:
+            img_bytes = base64.b64decode(request.photo_base64)
+            upload_dir = os.path.join(os.path.dirname(__file__), "correction_uploads")
+            os.makedirs(upload_dir, exist_ok=True)
+            fname = f"corr_{int(time.time())}_{secrets.token_hex(4)}.jpg"
+            fpath = os.path.join(upload_dir, fname)
+            with open(fpath, "wb") as f:
+                f.write(img_bytes)
+            photo_path = f"correction_uploads/{fname}"
+        except Exception as e:
+            logger.warning("Failed to save correction photo: %s", e)
+
+    corr = ProductCorrection(
+        product_id=pid,
+        product_name=request.product_name,
+        field=field_name,
+        old_value=request.old_value,
+        new_value=new_val,
+        user_identifier=user_hash,
+        photo_url=photo_path,
+        notes=request.notes,
+        status="pending",
+        is_community_verified=False,
+        created_at=datetime.datetime.utcnow()
+    )
+    db.insert(corr)
+
+    # Check matching independent user confirmations (3+ distinct users)
+    all_corrs = db.find_many(ProductCorrection, {"product_id": pid, "field": field_name})
+    normalized_target = new_val.lower().strip()
+    matching_users = set()
+    for c in all_corrs:
+        if (c.new_value or "").lower().strip() == normalized_target:
+            matching_users.add(c.user_identifier)
+
+    confirm_count = len(matching_users)
+    is_community_verified = False
+
+    if confirm_count >= 3 and is_sane:
+        is_community_verified = True
+        # Mark all matching corrections as community verified
+        for c in all_corrs:
+            if (c.new_value or "").lower().strip() == normalized_target and not c.is_community_verified:
+                c.is_community_verified = True
+                c.status = "community_verified"
+                db.update(c)
+
+    msg = (
+        "Community verified! (3+ independent confirmations recorded)"
+        if is_community_verified
+        else f"Correction recorded. ({confirm_count}/3 matching confirmations required for Community Verification)"
+    )
+
+    return FieldCorrectionResponse(
+        status="success",
+        message=msg,
+        correction_id=corr.id or 1,
+        is_community_verified=is_community_verified,
+        matching_confirmations=confirm_count
+    )
+
+
+def verify_admin_access(
+    req: Request,
+    current_user: Optional[User] = Depends(get_current_user_optional)
+):
+    admin_key = req.headers.get("X-Admin-Key")
+    configured_key = os.getenv("ADMIN_API_KEY", "safebite_admin_secret_key_2026")
+    if admin_key and admin_key == configured_key:
+        return True
+    if current_user and getattr(current_user, "role", "") == "admin":
+        return True
+    raise HTTPException(status_code=403, detail="Forbidden: Admin credentials or X-Admin-Key required.")
+
+
+@app.get("/api/admin/corrections", response_model=AdminCorrectionListResponse, tags=["Admin Moderation"])
+def get_admin_corrections_list(
+    authorized: bool = Depends(verify_admin_access),
+    db: MongoStore = Depends(get_db)
+):
+    """
+    Admin-only review list of all user-submitted field corrections on backend (never in the app).
+    """
+    items = db.find_many(ProductCorrection, {})
+    results = [
+        AdminCorrectionItem(
+            id=item.id or 0,
+            product_id=item.product_id,
+            product_name=item.product_name,
+            field=item.field,
+            old_value=item.old_value,
+            new_value=item.new_value,
+            user_count=1,
+            is_community_verified=bool(item.is_community_verified),
+            status=item.status or "pending",
+            created_at=item.created_at.isoformat() if item.created_at else "",
+            photo_url=item.photo_url,
+            notes=item.notes
+        )
+        for item in reversed(items)
+    ]
+    return AdminCorrectionListResponse(status="success", corrections=results, total=len(results))
+
+
+@app.get("/api/admin/analytics/ocr-corrections", response_model=CorrectionStatsResponse, tags=["Admin Moderation"])
+def get_ocr_correction_analytics(
+    authorized: bool = Depends(verify_admin_access)
+):
+    """
+    Admin-only analytics tracking per-field correction counts to see which OCR fields are corrected most often.
+    """
+    stats = dict(FIELD_CORRECTION_STATS)
+    total = sum(stats.values())
+    most_freq = max(stats.items(), key=lambda x: x[1])[0] if stats else None
+    return CorrectionStatsResponse(
+        status="success",
+        total_corrections=total,
+        field_counts=stats,
+        most_frequent_field=most_freq
+    )
 
 
 if __name__ == "__main__":
