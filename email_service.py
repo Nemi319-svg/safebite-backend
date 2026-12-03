@@ -348,7 +348,7 @@ class ConsoleEmailProvider(EmailProvider):
 def get_email_provider() -> EmailProvider:
     """Factory to retrieve configured email provider instance."""
     provider_name = os.getenv("EMAIL_PROVIDER", EMAIL_PROVIDER_NAME).strip().lower()
-    api_key = os.getenv("EMAIL_API_KEY", EMAIL_API_KEY).strip()
+    api_key = os.getenv("EMAIL_API_KEY", "").strip()
 
     if provider_name == "console" or not api_key:
         return ConsoleEmailProvider()
@@ -361,12 +361,13 @@ def get_email_provider() -> EmailProvider:
 
 def is_email_configured() -> bool:
     """Returns True if transactional email is configured and enabled."""
-    if not EMAIL_ENABLED:
+    enabled = os.getenv("EMAIL_ENABLED", "true" if EMAIL_ENABLED else "false").strip().lower() in ("true", "1", "yes")
+    if not enabled:
         return False
     provider = os.getenv("EMAIL_PROVIDER", EMAIL_PROVIDER_NAME).strip().lower()
     if provider == "console":
         return True
-    return bool(os.getenv("EMAIL_API_KEY", EMAIL_API_KEY).strip())
+    return bool(os.getenv("EMAIL_API_KEY", "").strip())
 
 
 # Backward compatibility alias

@@ -99,8 +99,27 @@ from cloudinary_service import (
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("safebite.api")
 
-# Auto-seed the existing demo account after MongoDB is available.
+def is_production_runtime() -> bool:
+    """Returns True when running in production (Render or explicit prod flags) and not in pytest."""
+    if os.getenv("TESTING", "").lower() in ("1", "true"):
+        return False
+    return (
+        os.getenv("ENVIRONMENT", "").lower() in ("prod", "production")
+        or os.getenv("PRODUCTION", "").lower() in ("1", "true")
+        or bool(os.getenv("RENDER"))
+    )
+
+# Auto-seed the existing demo account only in non-production environments.
 def seed_default_user():
+    if is_production_runtime() and os.getenv("SEED_DEMO_USERS", "").lower() not in ("1", "true"):
+        logger.info("Production runtime detected: skipping default weak-password demo user seeding.")
+        try:
+            from seed_coupons import seed as seed_coupons_runner
+            seed_coupons_runner()
+        except Exception as e:
+            logger.warning("Auto-seed coupons error: %s", e)
+        return
+
     from database import store
 
     user = store.find_one(User, {"username": "demo_user"})
@@ -254,6 +273,8 @@ async def security_hardening_middleware(request: Request, call_next):
 
 # Enable CORS for Android / Web / Emulators
 ALLOWED_CORS_ORIGINS = [
+    "https://safebita.me",
+    "https://www.safebita.me",
     "https://safebite.app",
     "https://www.safebite.app",
     "https://safebite-g3fc.onrender.com",
@@ -263,7 +284,7 @@ ALLOWED_CORS_ORIGINS = [
 ]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=ALLOWED_CORS_ORIGINS if os.getenv("ENVIRONMENT") == "production" else ["*"],
+    allow_origins=ALLOWED_CORS_ORIGINS if is_production_runtime() else ["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -304,7 +325,7 @@ def is_valid_email_format(email: str) -> bool:
     return bool(re.match(email_regex, email.strip()))
 
 def hash_verification_code(code: str) -> str:
-    secret = os.getenv("SECRET_KEY", "safebite_verification_secret_salt")
+    secret = os.getenv("SECRET_KEY") or AUTH_SECRET_KEY
     return hashlib.sha256(f"{code.strip()}:{secret}".encode("utf-8")).hexdigest()
 
 def verify_code_hash(plain_code: str, stored_hash: Optional[str]) -> bool:
@@ -319,6 +340,8 @@ def verify_code_hash(plain_code: str, stored_hash: Optional[str]) -> bool:
 
 AUTH_SECRET_KEY = os.getenv("AUTH_SECRET_KEY") or os.getenv("JWT_SECRET") or os.getenv("SECRET_KEY")
 if not AUTH_SECRET_KEY:
+    if is_production_runtime():
+        logger.warning("SECURITY WARNING: AUTH_SECRET_KEY is not set in production; using ephemeral key (sessions will reset on restart).")
     AUTH_SECRET_KEY = secrets.token_hex(32)
 TOKEN_EXPIRE_SECONDS = 30 * 24 * 3600  # 30-day token lifetime
 
@@ -493,7 +516,27 @@ class GeminiKeyRequest(BaseModel):
     api_key: str
 
 @app.post("/config/gemini-key", tags=["Config"])
-def configure_gemini(request: GeminiKeyRequest):
+def configure_gemini(
+    request: GeminiKeyRequest,
+    x_admin_secret: Optional[str] = Header(None, alias="X-Admin-Secret"),
+    x_admin_key: Optional[str] = Header(None, alias="X-Admin-Key"),
+    current_user: Optional[User] = Depends(get_current_user_optional),
+):
+    is_authorized = bool(current_user and getattr(current_user, "role", "") == "admin")
+    if not is_authorized:
+        expected_admin_secret = os.getenv("ADMIN_SECRET", "").strip()
+        expected_admin_key = os.getenv("ADMIN_API_KEY", "").strip()
+        if expected_admin_secret and x_admin_secret and secrets.compare_digest(x_admin_secret.strip(), expected_admin_secret):
+            is_authorized = True
+        elif expected_admin_key and x_admin_key and secrets.compare_digest(x_admin_key.strip(), expected_admin_key):
+            is_authorized = True
+
+    if not is_authorized:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: Admin credentials required to modify server API configuration."
+        )
+
     success = set_gemini_api_key(request.api_key)
     return {
         "status": "success" if success else "error",
@@ -618,11 +661,17 @@ def _handle_resend_verification(email: str, db: MongoStore, client_ip: Optional[
     ).start()
     logger.info(f"Verification code dispatch initiated for {mask_email(clean_email)}")
 
-    is_dev = not (os.getenv("ENVIRONMENT", "").lower() in ("prod", "production") or os.getenv("PRODUCTION", "").lower() in ("1", "true"))
+    allow_demo_code = (
+        not is_production_runtime()
+        and (
+            os.getenv("TESTING", "").lower() in ("1", "true")
+            or os.getenv("ENABLE_DEMO_CODE", "").lower() in ("1", "true")
+        )
+    )
     return ResendVerificationResponse(
         status="success",
         message="A new verification code has been sent to your email.",
-        demo_code=code if is_dev else None
+        demo_code=code if allow_demo_code else None
     )
 
 def _handle_verify_email(email: str, code: str, db: MongoStore) -> VerifyEmailResponse:
@@ -881,9 +930,9 @@ def google_auth(request: GoogleAuthRequest, db: MongoStore = Depends(get_db)):
     clean_email = request.email.strip().lower()
     verified_name = request.name
 
-    # In testing environment or with mock tokens, allow mock token verification
+    # Only allow mock tokens when explicitly running under automated tests (TESTING=true)
     is_testing_env = os.environ.get("TESTING", "").lower() in ("true", "1")
-    if (is_testing_env or request.id_token.startswith("mock-")) and not request.id_token.startswith("mock-invalid"):
+    if is_testing_env and request.id_token.startswith("mock-") and not request.id_token.startswith("mock-invalid"):
         verified_email = clean_email
     else:
         try:
@@ -978,26 +1027,35 @@ def preview_welcome_email(username: Optional[str] = "Health Champion"):
 @app.post("/auth/send-welcome", tags=["Auth"])
 def send_welcome_endpoint(
     request: SendWelcomeRequest,
-    current_user: Optional[User] = Depends(get_current_user_optional),
+    raw_request: Request,
+    current_user: User = Depends(get_current_user),
     db: MongoStore = Depends(get_db)
 ):
     """
-    Manually sends or resends the SafeBite Welcome Email to a user's email address.
+    Manually sends or resends the SafeBite Welcome Email to the authenticated user's email address.
     """
     target_email = request.email.strip().lower()
     if not is_valid_email_format(target_email):
         raise HTTPException(status_code=400, detail="A valid email address is required.")
 
+    user_email = (current_user.email or "").strip().lower()
+    if current_user.role != "admin" and target_email != user_email:
+        raise HTTPException(status_code=403, detail="Forbidden: You can only send a welcome email to your own account.")
+
+    client_ip = get_client_ip(raw_request)
+    if not rate_limiter.is_allowed(f"welcome_email:{user_email or client_ip}", max_requests=3, window_seconds=3600):
+        raise HTTPException(status_code=429, detail="Welcome email rate limit exceeded. Please try again later.")
+
     user = db.find_one(User, {"email": target_email})
-    target_username = request.username or (user.username if user else "Friend")
+    target_username = request.username or (user.username if user else current_user.username)
 
     success, err = send_welcome_email(to_email=target_email, username=target_username)
     if not success and not (os.getenv("TESTING", "").lower() in ("1", "true")):
-        raise HTTPException(status_code=500, detail=f"Failed to send welcome email: {err}")
+        raise HTTPException(status_code=500, detail="Failed to send welcome email.")
 
     return {
         "status": "success",
-        "message": f"Welcome email sent successfully to {target_email}."
+        "message": f"Welcome email sent successfully to {mask_email(target_email)}."
     }
 
 @app.get("/profile", response_model=UserProfileResponse, tags=["Profile"])
@@ -3530,15 +3588,18 @@ def admin_add_food_product(
     Admin endpoint to ingest new food products without releasing a new APK.
     Verifies admin credentials or admin_secret.
     """
-    expected_secret = os.getenv("ADMIN_SECRET", "safebite_admin_secret_2026").strip()
+    expected_secret = os.getenv("ADMIN_SECRET", "").strip()
+    if not expected_secret and not is_production_runtime():
+        expected_secret = "safebite_admin_secret_2026"
     provided_secret = (request.admin_secret or "").strip()
     auth_header = (authorization or "").replace("Bearer ", "").strip()
 
     is_authorized = False
-    if provided_secret and secrets.compare_digest(provided_secret, expected_secret):
-        is_authorized = True
-    elif auth_header and secrets.compare_digest(auth_header, expected_secret):
-        is_authorized = True
+    if expected_secret:
+        if provided_secret and secrets.compare_digest(provided_secret, expected_secret):
+            is_authorized = True
+        elif auth_header and secrets.compare_digest(auth_header, expected_secret):
+            is_authorized = True
 
     if not is_authorized:
         raise HTTPException(
@@ -4130,9 +4191,11 @@ def verify_admin_access(
     req: Request,
     current_user: Optional[User] = Depends(get_current_user_optional)
 ):
-    admin_key = req.headers.get("X-Admin-Key")
-    configured_key = os.getenv("ADMIN_API_KEY", "safebite_admin_secret_key_2026")
-    if admin_key and admin_key == configured_key:
+    admin_key = (req.headers.get("X-Admin-Key") or "").strip()
+    configured_key = os.getenv("ADMIN_API_KEY", "").strip()
+    if not configured_key and not is_production_runtime():
+        configured_key = "safebite_admin_secret_key_2026"
+    if configured_key and admin_key and secrets.compare_digest(admin_key, configured_key):
         return True
     if current_user and getattr(current_user, "role", "") == "admin":
         return True
