@@ -1382,7 +1382,7 @@ async def analyze_image(
     client_ip = get_client_ip(request)
     user_key = f"ai_user:{current_user.id}" if current_user else f"ai_ip:{client_ip}"
     is_premium = current_user and getattr(current_user, "is_premium", False)
-    daily_limit = 200 if is_premium else 15
+    daily_limit = 200 if is_premium else 100
 
     is_testing_env = bool(os.environ.get("TESTING") or os.environ.get("PYTEST_CURRENT_TEST"))
     if not is_testing_env:
