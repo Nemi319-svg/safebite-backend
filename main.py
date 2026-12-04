@@ -3633,10 +3633,16 @@ def get_my_referral_code(
 
     user = current_user
     if not user.referral_code:
-        seed = f"{user.id}-{user.username}"
-        code = f"SB{hashlib.md5(seed.encode()).hexdigest()[:6].upper()}"
-        user.referral_code = code
-        db.update(user)
+        attempt = 0
+        while True:
+            seed = f"{user.id}-{user.username}" if attempt == 0 else f"{user.id}-{user.username}-{attempt}"
+            candidate = f"SB{hashlib.md5(seed.encode()).hexdigest()[:6].upper()}"
+            existing_owner = db.find_one(User, {"referral_code": candidate})
+            if not existing_owner or existing_owner.id == user.id:
+                user.referral_code = candidate
+                db.update(user)
+                break
+            attempt += 1
 
     records = db.find_many(ReferralRecord, {"referrer_user_id": user.id})
     total = len(records)

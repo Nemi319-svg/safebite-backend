@@ -91,6 +91,31 @@ def test_referral_flow_and_limits():
     assert resp_dup.status_code == 409
 
 
+def test_every_user_gets_unique_referral_code_without_collision():
+    import hashlib
+    u1 = create_fresh_user("nemi_one")
+    u2 = create_fresh_user("nemi_two")
+    u3 = create_fresh_user("nemi_three")
+
+    # Simulate pre-existing MD5 collision on u3's first candidate
+    first_candidate = f"SB{hashlib.md5(f'{u3.id}-{u3.username}'.encode()).hexdigest()[:6].upper()}"
+    u1.referral_code = first_candidate
+    store.update(u1)
+
+    t1 = create_access_token(u1.username, "user")
+    t2 = create_access_token(u2.username, "user")
+    t3 = create_access_token(u3.username, "user")
+
+    c1 = client.get("/api/referrals/my-code", headers={"Authorization": f"Bearer {t1}"}).json()["referral_code"]
+    c2 = client.get("/api/referrals/my-code", headers={"Authorization": f"Bearer {t2}"}).json()["referral_code"]
+    c3 = client.get("/api/referrals/my-code", headers={"Authorization": f"Bearer {t3}"}).json()["referral_code"]
+
+    assert c1 == first_candidate
+    assert len({c1, c2, c3}) == 3
+    assert c2 != "SBNEMI100"
+    assert c3 != "SBNEMI100"
+
+
 def test_cloud_sync_backup_and_restore():
     user = create_fresh_user("sync_user")
     token = create_access_token(user.username, "user")
