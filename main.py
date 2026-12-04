@@ -3617,25 +3617,21 @@ def admin_add_food_product(
 
 @app.get("/api/referrals/my-code", response_model=ReferralInfoResponse, tags=["Referrals"])
 def get_my_referral_code(
-    current_user: Optional[User] = Depends(get_current_user_optional),
+    current_user: User = Depends(get_current_user),
     db: MongoStore = Depends(get_db)
 ):
     """
     Returns the authenticated user's unique referral code and referral stats.
     Generates a deterministic unique code if not already assigned.
     """
-    user = current_user or db.find_one(User, {"username": "Nemi34913"}) or db.find_one(User, {"email": "nemisharma9257@gmail.com"}) or db.find_one(User, {"role": "user"})
-    if not user:
-        user = User(
-            username="Nemi34913",
-            email="nemisharma9257@gmail.com",
-            role="user",
-            is_verified=True,
-            email_verified=True,
-            referral_code="SBNEMI100"
+    username_lower = (current_user.username or "").lower()
+    if getattr(current_user, "role", "user") == "guest" or username_lower.startswith("guest_") or username_lower == "demo_user":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Please sign in to a registered SafeBite account to view your referral code."
         )
-        db.insert(user)
 
+    user = current_user
     if not user.referral_code:
         seed = f"{user.id}-{user.username}"
         code = f"SB{hashlib.md5(seed.encode()).hexdigest()[:6].upper()}"
@@ -3646,7 +3642,7 @@ def get_my_referral_code(
     total = len(records)
     return ReferralInfoResponse(
         referral_code=user.referral_code,
-        referral_link=f"https://safebite.app/ref/{user.referral_code}",
+        referral_link=f"https://safebita.me/ref/{user.referral_code}",
         total_referrals=total,
         days_earned=total * 7,
         max_referrals=20

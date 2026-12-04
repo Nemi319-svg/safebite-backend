@@ -42,12 +42,16 @@ def test_referral_flow_and_limits():
     token_a = create_access_token(referrer.username, "user")
     token_b = create_access_token(referee.username, "user")
 
+    # Unauthenticated referral lookup must fail cleanly
+    unauth_resp = client.get("/api/referrals/my-code")
+    assert unauth_resp.status_code == 401
+
     # Test get my referral code
     resp = client.get("/api/referrals/my-code", headers={"Authorization": f"Bearer {token_a}"})
     assert resp.status_code == 200
     data = resp.json()
     assert data["referral_code"] == code
-    assert f"https://safebite.app/ref/{code}" in data["referral_link"]
+    assert f"https://safebita.me/ref/{code}" in data["referral_link"]
     assert data["max_referrals"] == 20
 
     # Self-referral rejected
