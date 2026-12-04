@@ -1,3 +1,4 @@
+import dataclasses
 import datetime
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
@@ -332,6 +333,13 @@ class AnalysisResponse(BaseModel):
     explanation: Optional[str] = None  # Descriptive analysis text
     recommendations: List[str] = []  # Nutrition & dietary recommendations
     requires_user_confirmation: Optional[bool] = False  # Flag when low confidence or ambiguous
+    extraction_confidence_text: Optional[str] = None  # e.g. "5 of 6 values verified"
+    is_community_verified: Optional[bool] = False
+    scan_count: Optional[int] = 1
+    last_verified: Optional[str] = None
+    last_verified_date: Optional[str] = None
+    source_line: Optional[str] = None
+    is_incomplete: Optional[bool] = False
 
     @model_validator(mode="before")
     @classmethod
@@ -673,6 +681,8 @@ class SubscriptionStatusResponse(BaseModel):
     message: str = ""
     source: Optional[str] = None  # "play", "coupon", or None
     premium_until: Optional[str] = None
+    coupon_redeemed: bool = False
+    redeemed_coupon_code: Optional[str] = None
 
 
 class CouponRedeemRequest(BaseModel):
@@ -906,6 +916,22 @@ class ProductReport:
     created_at: datetime.datetime = field(default_factory=datetime.datetime.utcnow)
 
 
+@dataclass
+class ProductCorrection:
+    id: Optional[int] = None
+    product_id: str = ""
+    product_name: Optional[str] = None
+    field: str = ""
+    old_value: Optional[str] = None
+    new_value: str = ""
+    user_identifier: str = ""
+    photo_url: Optional[str] = None
+    notes: Optional[str] = None
+    status: str = "pending"  # "pending", "approved", "rejected", "community_verified"
+    is_community_verified: bool = False
+    created_at: datetime.datetime = dataclasses.field(default_factory=datetime.datetime.utcnow)
+
+
 class ReferralInfoResponse(BaseModel):
     referral_code: str
     referral_link: str
@@ -1020,3 +1046,50 @@ class AdminModerationListResponse(BaseModel):
     status: str = "success"
     submissions: List[AdminModerationItem] = []
     total: int = 0
+
+
+class FieldCorrectionRequest(BaseModel):
+    product_id: str
+    product_name: Optional[str] = None
+    field: str
+    old_value: Optional[str] = None
+    new_value: str
+    photo_base64: Optional[str] = None
+    notes: Optional[str] = None
+    consent_to_analytics: Optional[bool] = True
+
+
+class FieldCorrectionResponse(BaseModel):
+    status: str = "success"
+    message: str
+    correction_id: Optional[int] = None
+    is_community_verified: bool = False
+    matching_confirmations: int = 1
+
+
+class AdminCorrectionItem(BaseModel):
+    id: int
+    product_id: str
+    product_name: Optional[str] = None
+    field: str
+    old_value: Optional[str] = None
+    new_value: str
+    user_count: int = 1
+    is_community_verified: bool = False
+    status: str = "pending"
+    created_at: str
+    photo_url: Optional[str] = None
+    notes: Optional[str] = None
+
+
+class AdminCorrectionListResponse(BaseModel):
+    status: str = "success"
+    corrections: List[AdminCorrectionItem] = []
+    total: int = 0
+
+
+class CorrectionStatsResponse(BaseModel):
+    status: str = "success"
+    total_corrections: int = 0
+    field_counts: Dict[str, int] = {}
+    most_frequent_field: Optional[str] = None

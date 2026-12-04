@@ -287,3 +287,51 @@ def test_concurrent_redemptions_safety():
     conflicts = [code for code in results if code == 409]
     assert len(successes) == 1, f"Expected 1 success, got {results}"
     assert len(conflicts) == 2, f"Expected 2 conflicts, got {results}"
+
+
+def test_subscription_persists_across_logout_relogin_and_coupon_never_reapplies():
+    """
+    Simulates: redeem NEMI100 -> logout (new token on re-login) -> verify subscription persists,
+    and verify NEMI100 cannot be redeemed a second time even after expiry.
+    """
+    db = next(get_db())
+    u = db.find_one(User, {"username": "coupon_user_1"})
+    headers_session1 = {"Authorization": f"Bearer {create_access_token('coupon_user_1', 'user')}"}
+
+    r1 = client.post("/api/coupons/redeem", headers=headers_session1, json={"code": "NEMI100"})
+    assert r1.status_code == 200
+
+    # New login session after logout
+    headers_session2 = {"Authorization": f"Bearer {create_access_token('coupon_user_1', 'user')}"}
+    status_resp = client.get("/api/subscription/status", headers=headers_session2)
+    assert status_resp.status_code == 200
+    sdata = status_resp.json()
+    assert sdata["is_premium"] is True
+    assert sdata["coupon_redeemed"] is True
+    assert sdata["redeemed_coupon_code"] == "NEMI100"
+
+    # Attempting NEMI100 again after re-login must be rejected with 409 ALREADY_REDEEMED
+    r2 = client.post("/api/coupons/redeem", headers=headers_session2, json={"code": "NEMI100"})
+    assert r2.status_code == 409
+    assert r2.json()["errorCode"] == "ALREADY_REDEEMED"
+
+    # Even after the 30-day coupon expires, NEMI100 still cannot be redeemed a second time
+    redemption = db.find_one(CouponRedemption, {"user_id": u.id})
+    redemption.premium_until = datetime.datetime.utcnow() - datetime.timedelta(days=1)
+    db.update(redemption)
+
+    expired_status = client.get("/api/subscription/status", headers=headers_session2)
+    assert expired_status.status_code == 200
+    edata = expired_status.json()
+    assert edata["is_premium"] is False
+    assert edata["coupon_redeemed"] is True
+
+    r3 = client.post("/api/coupons/redeem", headers=headers_session2, json={"code": "NEMI100"})
+    assert r3.status_code == 409
+    assert r3.json()["errorCode"] == "ALREADY_REDEEMED"
+
+    # Logged-out / unauthenticated status check never leaks another user's subscription
+    anon_status = client.get("/api/subscription/status")
+    assert anon_status.status_code == 200
+    assert anon_status.json()["is_premium"] is False
+    assert anon_status.json()["coupon_redeemed"] is False

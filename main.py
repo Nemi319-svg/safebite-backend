@@ -3300,31 +3300,18 @@ async def rtdn_webhook(request: Request, db: MongoStore = Depends(get_db)):
 @app.post("/api/coupons/redeem", tags=["Monetization"])
 def redeem_coupon(
     request: CouponRedeemRequest,
-    current_user: Optional[User] = Depends(get_current_user_optional),
+    current_user: User = Depends(get_current_user),
     db: MongoStore = Depends(get_db)
 ):
     """
     Redeems a promotional coupon for 30 days of SafeBite Premium.
+    - Requires an authenticated user account.
     - Single redemption per user across all codes.
     - Rate-limited to max 5 attempts per user per hour.
     - Authoritative backend verification for NEMI100, GUDDU100, and configured coupons.
     """
     try:
-        user = current_user
-        if not user:
-            user = db.find_one(User, {"username": "Nemi34913"}) or db.find_one(User, {"email": "nemisharma9257@gmail.com"}) or db.find_one(User, {"role": "user"})
-        if not user:
-            user = User(
-                username="Nemi34913",
-                email="nemisharma9257@gmail.com",
-                hashed_password=bcrypt.hashpw("password123".encode("utf-8"), bcrypt.gensalt()).decode("utf-8"),
-                role="user",
-                is_verified=True,
-                email_verified=True,
-                referral_code="SBNEMI100"
-            )
-            db.insert(user)
-        result = redeem_coupon_for_user(request.code, user, db)
+        result = redeem_coupon_for_user(request.code, current_user, db)
         return JSONResponse(status_code=200, content=result)
     except HTTPException as he:
         error_info = he.detail if isinstance(he.detail, dict) else {"error_code": "ERROR", "message": str(he.detail)}
@@ -3351,17 +3338,20 @@ def get_subscription_status(
     Authoritatively returns current verified subscription entitlement for authenticated user,
     combining Google Play Billing and promotional coupons with late-expiry precedence.
     """
-    user = current_user or db.find_one(User, {"email": "nemisharma9257@gmail.com"}) or db.find_one(User, {"role": "user"})
+    user = current_user
     if not user:
         return SubscriptionStatusResponse(
-            is_active=False,
-            status="INACTIVE",
-            source="none",
-            has_active_subscription=False,
-            is_premium=False
+            status="NONE",
+            source=None,
+            is_premium=False,
+            coupon_redeemed=False,
+            redeemed_coupon_code=None,
+            message="Please sign in to check subscription status."
         )
     sub = db.find_one(Subscription, {"user_id": user.id})
     redemption = db.find_one(CouponRedemption, {"user_id": user.id})
+    has_redeemed_coupon = redemption is not None
+    redeemed_code = redemption.code if redemption else None
     now = datetime.datetime.utcnow()
 
     # Determine Play subscription active state
@@ -3391,6 +3381,8 @@ def get_subscription_status(
             auto_renewing=sub.auto_renewing,
             source="play",
             premium_until=later_expiry.isoformat(),
+            coupon_redeemed=has_redeemed_coupon,
+            redeemed_coupon_code=redeemed_code,
             message="SafeBite Premium is active."
         )
 
@@ -3405,6 +3397,8 @@ def get_subscription_status(
             auto_renewing=sub.auto_renewing,
             source="play",
             premium_until=play_expiry.isoformat(),
+            coupon_redeemed=has_redeemed_coupon,
+            redeemed_coupon_code=redeemed_code,
             message="SafeBite Premium is active via Google Play."
         )
 
@@ -3419,6 +3413,8 @@ def get_subscription_status(
             auto_renewing=False,
             source="coupon",
             premium_until=coupon_expiry.isoformat(),
+            coupon_redeemed=True,
+            redeemed_coupon_code=redemption.code,
             message="SafeBite Premium is active via coupon."
         )
 
@@ -3440,12 +3436,16 @@ def get_subscription_status(
             auto_renewing=False,
             source=None,
             premium_until=None,
+            coupon_redeemed=has_redeemed_coupon,
+            redeemed_coupon_code=redeemed_code,
             message="Your SafeBite Premium subscription has expired."
         )
 
     return SubscriptionStatusResponse(
         is_premium=False,
         status="NONE",
+        coupon_redeemed=has_redeemed_coupon,
+        redeemed_coupon_code=redeemed_code,
         message="No active subscription found for this account."
     )
 

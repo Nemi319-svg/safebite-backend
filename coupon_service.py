@@ -75,34 +75,24 @@ def redeem_coupon_for_user(
             detail={"error_code": "INVALID_CODE", "message": "Please enter a valid coupon code."}
         )
 
-    # Fallback to persistent user if missing or unauthenticated
+    # Require a persistent authenticated user (never silently attribute to another account)
     if not user or not getattr(user, "id", None):
-        user = (
-            db.find_one(User, {"username": "Nemi34913"})
-            or db.find_one(User, {"email": "nemisharma9257@gmail.com"})
-            or db.find_one(User, {"role": "user"})
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={"error_code": "NOT_AUTHENTICATED", "message": "Please sign in to your SafeBite account to redeem coupons."}
         )
-        if not user:
-            user = User(
-                username="Nemi34913",
-                email="nemisharma9257@gmail.com",
-                role="user",
-                is_verified=True,
-                email_verified=True
-            )
-            db.insert(user)
 
-    # Check guest status - allow promotional codes (NEMI100, GUDDU100) even for guest/demo
+    # Check guest status - guest sessions must sign in so coupons stay tied to one user account
     username_lower = (user.username or "").lower()
     is_guest = getattr(user, "role", "user") == "guest" or username_lower.startswith("guest_")
-    if is_guest and code not in ("NEMI100", "GUDDU100"):
+    if is_guest:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={"error_code": "NOT_AUTHENTICATED", "message": "Please sign in to your SafeBite account to redeem coupons."}
         )
 
-    # Rate limiting check (5 attempts per user per hour, bypassed for promotional codes)
-    if code not in ("NEMI100", "GUDDU100") and not check_and_record_attempt(user.id):
+    # Rate limiting check (5 attempts per user per hour)
+    if not check_and_record_attempt(user.id):
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail={
@@ -114,17 +104,17 @@ def redeem_coupon_for_user(
     now = datetime.datetime.utcnow()
 
     with _redeem_lock:
-        # Check single redemption per user constraint - return existing active entitlement gracefully
+        # Enforce strict single redemption per user across all codes and sessions
         existing_redemption = db.find_one(CouponRedemption, {"user_id": user.id})
         if existing_redemption:
-            logger.info("User %s already redeemed coupon %s, returning active entitlement", user.id, existing_redemption.code)
-            prem_until_iso = existing_redemption.premium_until.isoformat() if hasattr(existing_redemption.premium_until, "isoformat") else str(existing_redemption.premium_until)
-            return {
-                "success": True,
-                "premiumUntil": prem_until_iso,
-                "premium_until": prem_until_iso,
-                "message": f"Coupon {existing_redemption.code} is active on your account! Enjoy SafeBite Premium."
-            }
+            logger.info("User %s attempted duplicate coupon %s (already redeemed %s)", user.id, code, existing_redemption.code)
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "error_code": "ALREADY_REDEEMED",
+                    "message": f"You have already redeemed coupon {existing_redemption.code} on this account. Each user can use a coupon only once."
+                }
+            )
 
         # Lookup coupon with auto-seeding guarantee for default codes
         coupon = db.find_one(Coupon, {"code": code})
