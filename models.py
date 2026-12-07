@@ -31,6 +31,7 @@ class User:
     failed_verification_attempts: int = 0
     created_at: datetime.datetime = field(default_factory=datetime.datetime.utcnow)
     referral_code: Optional[str] = None
+    welcome_email_sent: bool = False
 
 
 @dataclass
@@ -90,6 +91,7 @@ class Subscription:
     auto_renewing: bool = True
     verified_at: datetime.datetime = field(default_factory=datetime.datetime.utcnow)
     last_checked_at: datetime.datetime = field(default_factory=datetime.datetime.utcnow)
+    last_congrats_token_hash: Optional[str] = None
 
 
 @dataclass

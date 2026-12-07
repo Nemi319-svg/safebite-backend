@@ -28,8 +28,11 @@ from email_service import (
     get_verification_email_text,
     get_welcome_email_html,
     get_welcome_email_text,
+    get_subscription_congrats_email_html,
+    get_subscription_congrats_email_text,
     send_verification_email,
     send_welcome_email,
+    send_subscription_congrats_email,
 )
 
 
@@ -275,3 +278,178 @@ def test_secrets_and_otps_never_appear_in_logs():
         assert "<html>" not in log_output.lower()
     finally:
         logger.removeHandler(handler)
+
+
+# -----------------------------------------------------------------------------
+# Test 8: Subscription Congratulations Template & Content
+# -----------------------------------------------------------------------------
+def test_subscription_congrats_email_templates_and_sender():
+    mock_provider = MockRecordingProvider()
+    ok, err = send_subscription_congrats_email(
+        to_email="premium.user@example.com",
+        username="Rupal Sharma",
+        plan_name="SafeBite Premium Monthly",
+        expiry_str="07 Jan 2027",
+        provider=mock_provider,
+    )
+    assert ok is True
+    assert err is None
+    assert len(mock_provider.sent_messages) == 1
+    msg = mock_provider.sent_messages[0]
+    assert "Congratulations" in msg["subject"]
+    assert "SafeBite Premium Monthly" in msg["text"]
+    assert "07 Jan 2027" in msg["text"]
+    assert "Rupal Sharma" in msg["html"]
+    assert "onrender.com" not in msg["html"].lower()
+
+    hi_html = get_subscription_congrats_email_html("रूपल", plan_name="SafeBite Premium Yearly", expiry_str="07 Dec 2027", language="hi")
+    hi_text = get_subscription_congrats_email_text("रूपल", plan_name="SafeBite Premium Yearly", expiry_str="07 Dec 2027", language="hi")
+    assert "बधाई हो" in hi_html
+    assert "बधाई हो" in hi_text
+
+
+# -----------------------------------------------------------------------------
+# Test 9: Welcome Email Sent Only to New Users & Congrats Email on Subscription
+# -----------------------------------------------------------------------------
+def test_welcome_email_only_new_users_and_congrats_on_subscription(monkeypatch, tmp_path):
+    monkeypatch.setenv("TESTING", "true")
+    import uuid
+    import main
+    from fastapi.testclient import TestClient
+    from models import User, Subscription, CouponRedemption
+    from database import get_db
+
+    db = next(get_db())
+    client = TestClient(main.app)
+
+    welcome_calls = []
+    congrats_calls = []
+
+    class ImmediateThread:
+        def __init__(self, target=None, args=(), kwargs=None, daemon=True):
+            self._target = target
+            self._args = args
+            self._kwargs = kwargs or {}
+
+        def start(self):
+            if self._target:
+                self._target(*self._args, **self._kwargs)
+
+    monkeypatch.setattr(main.threading, "Thread", ImmediateThread)
+    monkeypatch.setattr(
+        main,
+        "send_welcome_email",
+        lambda to_email, username=None, **kw: welcome_calls.append((to_email, username)) or (True, None),
+    )
+    monkeypatch.setattr(
+        main,
+        "send_subscription_congrats_email",
+        lambda to_email, username=None, plan_name="", expiry_str=None, **kw: congrats_calls.append((to_email, username, plan_name, expiry_str)) or (True, None),
+    )
+
+    unique_suffix = uuid.uuid4().hex[:8]
+    new_email = f"newuser_{unique_suffix}@example.com"
+    existing_email = f"existing_{unique_suffix}@example.com"
+    existing_username = f"ExistingUser_{unique_suffix}"
+
+    # Pre-create existing verified user
+    existing_user = User(
+        username=existing_username,
+        email=existing_email,
+        hashed_password="hashed_pw_dummy",
+        role="user",
+        is_verified=True,
+        email_verified=True,
+        welcome_email_sent=True,
+    )
+    db.insert(existing_user)
+
+    try:
+        # 1. Existing user logging in via Google -> NO welcome email
+        res_existing_google = client.post(
+            "/auth/google",
+            json={"email": existing_email, "name": "Existing User", "id_token": f"mock-google-{unique_suffix}"},
+        )
+        assert res_existing_google.status_code == 200
+        assert len(welcome_calls) == 0
+
+        # 2. Existing user hitting /auth/send-welcome -> skipped, NO welcome email
+        existing_token = main.create_access_token(existing_username, "user")
+        res_resend = client.post(
+            "/auth/send-welcome",
+            headers={"Authorization": f"Bearer {existing_token}"},
+            json={"email": existing_email, "username": existing_username},
+        )
+        assert res_resend.status_code == 200
+        assert res_resend.json().get("status") == "skipped"
+        assert len(welcome_calls) == 0
+
+        # 3. Brand-new user via Google Sign-In -> gets welcome email ONCE
+        res_new_google_1 = client.post(
+            "/auth/google",
+            json={"email": new_email, "name": "New Tester", "id_token": f"mock-google-new-{unique_suffix}"},
+        )
+        assert res_new_google_1.status_code == 200
+        assert len(welcome_calls) == 1
+        assert welcome_calls[0][0] == new_email
+
+        # Repeat Google sign-in by that same user -> still only 1 welcome email total
+        res_new_google_2 = client.post(
+            "/auth/google",
+            json={"email": new_email, "name": "New Tester", "id_token": f"mock-google-new-{unique_suffix}"},
+        )
+        assert res_new_google_2.status_code == 200
+        assert len(welcome_calls) == 1
+
+        # 4. Play Subscription purchase -> sends congratulation email ONCE for that token
+        purchase_token = f"sub_tok_{unique_suffix}"
+        res_sub1 = client.post(
+            "/api/subscription/verify",
+            headers={"Authorization": f"Bearer {existing_token}"},
+            json={
+                "purchase_token": purchase_token,
+                "product_id": "safebite_premium_monthly",
+                "package_name": "com.safebite.app",
+                "order_id": f"GPA.TEST-{unique_suffix}",
+            },
+        )
+        assert res_sub1.status_code == 200
+        assert len(congrats_calls) == 1
+        assert congrats_calls[0][0] == existing_email
+        assert "Monthly" in congrats_calls[0][2]
+
+        # App startup re-sync of same purchase_token -> NO duplicate congrats email
+        res_sub2 = client.post(
+            "/api/subscription/verify",
+            headers={"Authorization": f"Bearer {existing_token}"},
+            json={
+                "purchase_token": purchase_token,
+                "product_id": "safebite_premium_monthly",
+                "package_name": "com.safebite.app",
+                "order_id": f"GPA.TEST-{unique_suffix}",
+            },
+        )
+        assert res_sub2.status_code == 200
+        assert len(congrats_calls) == 1
+
+        # 5. Coupon redemption -> also sends congratulation email
+        coupon_token = res_new_google_1.json()["token"]
+        res_coupon = client.post(
+            "/api/coupons/redeem",
+            headers={"Authorization": f"Bearer {coupon_token}"},
+            json={"code": "NEMI100"},
+        )
+        assert res_coupon.status_code == 200
+        assert len(congrats_calls) == 2
+        assert congrats_calls[1][0] == new_email
+        assert "NEMI100" in congrats_calls[1][2]
+    finally:
+        u1 = db.find_one(User, {"email": existing_email})
+        if u1:
+            db.delete_many(Subscription, {"user_id": u1.id})
+            db.delete(u1)
+        u2 = db.find_one(User, {"email": new_email})
+        if u2:
+            db.delete_many(Subscription, {"user_id": u2.id})
+            db.delete_many(CouponRedemption, {"user_id": u2.id})
+            db.delete(u2)

@@ -8,13 +8,13 @@ from typing import Any, Dict, List, Optional, Type, TypeVar
 
 from dotenv import load_dotenv
 
-from models import ChatMessage, Conversation, SavedFood, Scan, Subscription, User, Coupon, CouponRedemption, ReferralRecord, UserSyncBackup, FeedbackItem, ProductSubmission, ProductReport
+from models import ChatMessage, Conversation, SavedFood, Scan, Subscription, User, Coupon, CouponRedemption, ReferralRecord, UserSyncBackup, FeedbackItem, ProductSubmission, ProductReport, ProductCorrection
 
 load_dotenv()
 
 logger = logging.getLogger("safebite.database")
 
-Document = TypeVar("Document", User, Scan, SavedFood, Subscription, Conversation, ChatMessage, Coupon, CouponRedemption, ReferralRecord, UserSyncBackup, FeedbackItem, ProductSubmission, ProductReport)
+Document = TypeVar("Document", User, Scan, SavedFood, Subscription, Conversation, ChatMessage, Coupon, CouponRedemption, ReferralRecord, UserSyncBackup, FeedbackItem, ProductSubmission, ProductReport, ProductCorrection)
 
 # Safe fallback for PyMongo imports
 try:
@@ -218,6 +218,7 @@ class SQLiteStore(MongoStore):
         FeedbackItem: "feedback",
         ProductSubmission: "product_submissions",
         ProductReport: "product_reports",
+        ProductCorrection: "product_corrections",
     }
 
     _date_fields = {
@@ -229,10 +230,11 @@ class SQLiteStore(MongoStore):
         ChatMessage: {"created_at"},
         Coupon: {"expires_at", "created_at"},
         CouponRedemption: {"redeemed_at", "premium_until"},
+        ProductCorrection: {"created_at"},
     }
 
     _bool_fields = {
-        User: {"is_diabetic", "is_verified", "email_verified"},
+        User: {"is_diabetic", "is_verified", "email_verified", "welcome_email_sent"},
         Scan: set(),
         SavedFood: set(),
         Subscription: {"auto_renewing"},
@@ -240,6 +242,7 @@ class SQLiteStore(MongoStore):
         ChatMessage: set(),
         Coupon: {"active"},
         CouponRedemption: set(),
+        ProductCorrection: {"is_community_verified"},
     }
 
     _int_fields = {
@@ -303,7 +306,9 @@ class SQLiteStore(MongoStore):
                 verification_expires_at TEXT,
                 verification_last_sent_at TEXT,
                 failed_verification_attempts INTEGER DEFAULT 0,
-                created_at TEXT
+                created_at TEXT,
+                referral_code TEXT,
+                welcome_email_sent INTEGER DEFAULT 0
             )
             """)
             cursor.execute("""
@@ -363,6 +368,7 @@ class SQLiteStore(MongoStore):
                 auto_renewing INTEGER DEFAULT 1,
                 verified_at TEXT,
                 last_checked_at TEXT,
+                last_congrats_token_hash TEXT,
                 FOREIGN KEY(user_id) REFERENCES users(id)
             )
             """)
@@ -511,12 +517,29 @@ class SQLiteStore(MongoStore):
                 created_at TEXT
             )
             """)
+            cursor.execute("""
+            CREATE TABLE IF NOT EXISTS product_corrections (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                product_id TEXT NOT NULL,
+                product_name TEXT,
+                field TEXT NOT NULL,
+                old_value TEXT,
+                new_value TEXT NOT NULL,
+                user_identifier TEXT NOT NULL,
+                photo_url TEXT,
+                notes TEXT,
+                status TEXT DEFAULT 'pending',
+                is_community_verified INTEGER DEFAULT 0,
+                created_at TEXT
+            )
+            """)
             cursor.execute("CREATE INDEX IF NOT EXISTS ix_referrals_referrer ON referral_records(referrer_user_id)")
             cursor.execute("CREATE INDEX IF NOT EXISTS ix_referrals_referee ON referral_records(referee_user_id)")
             cursor.execute("CREATE INDEX IF NOT EXISTS ix_referrals_code ON referral_records(referral_code)")
             cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS ix_sync_user_id ON user_sync_backups(user_id)")
             cursor.execute("CREATE INDEX IF NOT EXISTS ix_submissions_barcode ON product_submissions(barcode)")
             cursor.execute("CREATE INDEX IF NOT EXISTS ix_reports_barcode ON product_reports(barcode)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS ix_corrections_prod_field ON product_corrections(product_id, field)")
 
             # Migration guard: Drop legacy phone OTP columns if present
             try:
@@ -537,15 +560,24 @@ class SQLiteStore(MongoStore):
                 logger.debug("SQLite drop column: %s", dme)
 
             # Migration guard: Add missing columns if upgrading from legacy SQLite
-            try:
-                res = cursor.execute("PRAGMA table_info(users)")
-                existing_cols = {row["name"] for row in res.fetchall()}
-                user_flds = {f.name: f.type for f in fields(User)}
-                for col_name in user_flds:
-                    if col_name not in existing_cols and col_name != "id":
-                        cursor.execute(f"ALTER TABLE users ADD COLUMN {col_name} TEXT")
-            except Exception as me:
-                logger.debug("SQLite column check: %s", me)
+            for model_cls, tbl_name in ((User, "users"), (Subscription, "subscriptions")):
+                try:
+                    res = cursor.execute(f"PRAGMA table_info({tbl_name})")
+                    existing_cols = {row["name"] for row in res.fetchall()}
+                    model_flds = {f.name: f.type for f in fields(model_cls)}
+                    bool_set = self._bool_fields.get(model_cls, set())
+                    int_set = self._int_fields.get(model_cls, set())
+                    for col_name in model_flds:
+                        if col_name not in existing_cols and col_name != "id":
+                            if col_name in bool_set:
+                                col_def = "INTEGER DEFAULT 0"
+                            elif col_name in int_set:
+                                col_def = "INTEGER DEFAULT 0"
+                            else:
+                                col_def = "TEXT"
+                            cursor.execute(f"ALTER TABLE {tbl_name} ADD COLUMN {col_name} {col_def}")
+                except Exception as me:
+                    logger.debug("SQLite column check (%s): %s", tbl_name, me)
 
             conn.commit()
 
@@ -585,7 +617,10 @@ class SQLiteStore(MongoStore):
 
         for bf in bool_fields:
             if bf in data and data[bf] is not None:
-                data[bf] = bool(data[bf])
+                if isinstance(data[bf], str):
+                    data[bf] = data[bf].strip().lower() in ("1", "true", "yes")
+                else:
+                    data[bf] = bool(data[bf])
 
         for inf in int_fields:
             if inf in data and data[inf] is not None:

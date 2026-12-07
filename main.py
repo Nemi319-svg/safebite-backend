@@ -13,7 +13,7 @@ import hmac
 import base64
 import json
 import logging
-from typing import Optional, List, Dict
+from typing import Any, Optional, List, Dict
 from dotenv import load_dotenv
 
 # Load environment variables from .env if present
@@ -81,6 +81,7 @@ from ocr_fallback import run_ocr_fallback
 from email_service import (
     send_verification_email,
     send_welcome_email,
+    send_subscription_congrats_email,
     get_welcome_email_html,
     is_email_configured,
     is_smtp_configured,
@@ -135,12 +136,14 @@ def seed_default_user():
             gender="Other",
             is_diabetic=False,
             is_verified=True,
-            email_verified=True
+            email_verified=True,
+            welcome_email_sent=True
         ))
         logger.info("Default user 'demo_user' seeded successfully in MongoDB.")
-    elif not user.is_verified or not user.email_verified:
+    elif not user.is_verified or not user.email_verified or not user.welcome_email_sent:
         user.is_verified = True
         user.email_verified = True
+        user.welcome_email_sent = True
         if not user.email:
             user.email = "demo@safebite.app"
         store.update(user)
@@ -156,12 +159,14 @@ def seed_default_user():
             age=22,
             is_verified=True,
             email_verified=True,
+            welcome_email_sent=True,
             referral_code="SBNEMI100"
         ))
         logger.info("User 'Nemi34913' seeded successfully.")
-    elif not nemi.is_verified or not nemi.email_verified or not nemi.referral_code:
+    elif not nemi.is_verified or not nemi.email_verified or not nemi.referral_code or not nemi.welcome_email_sent:
         nemi.is_verified = True
         nemi.email_verified = True
+        nemi.welcome_email_sent = True
         if not nemi.referral_code:
             nemi.referral_code = "SBNEMI100"
         store.update(nemi)
@@ -735,9 +740,14 @@ def _handle_verify_email(email: str, code: str, db: MongoStore) -> VerifyEmailRe
             detail=f"Incorrect verification code. {remaining} attempt(s) remaining."
         )
 
+    # Send welcome email only for a genuinely new user verified for the first time
+    should_send_welcome = (not user.email_verified) and (not getattr(user, "welcome_email_sent", False))
+
     # Mark as verified and invalidate code
     user.is_verified = True
     user.email_verified = True
+    if should_send_welcome:
+        user.welcome_email_sent = True
     user.verification_code_hash = None
     user.verification_expires_at = None
     user.failed_verification_attempts = 0
@@ -746,16 +756,16 @@ def _handle_verify_email(email: str, code: str, db: MongoStore) -> VerifyEmailRe
     verification_codes.pop(clean_email, None)
     logger.info(f"User {user.username} ({user.email}) successfully verified email.")
 
-    # Dispatch rich Welcome Email asynchronously in background thread so HTTP response is instant
-    try:
-        import threading
-        threading.Thread(
-            target=send_welcome_email,
-            args=(user.email, user.username),
-            daemon=True
-        ).start()
-    except Exception as e:
-        logger.warning(f"Failed to trigger welcome email thread: {e}")
+    # Dispatch Welcome Email asynchronously in background thread ONLY for new users
+    if should_send_welcome and user.email and is_valid_email_format(user.email):
+        try:
+            threading.Thread(
+                target=send_welcome_email,
+                args=(user.email, user.username),
+                daemon=True
+            ).start()
+        except Exception as e:
+            logger.warning(f"Failed to trigger welcome email thread: {e}")
 
     token = create_access_token(user.username, role=user.role or "user")
 
@@ -969,7 +979,8 @@ def google_auth(request: GoogleAuthRequest, db: MongoStore = Depends(get_db)):
 
     clean_email = verified_email
     user = db.find_one(User, {"email": clean_email})
-    if not user:
+    is_new_google_user = user is None
+    if is_new_google_user:
         raw_name = (verified_name or clean_email.split("@")[0]).strip()
         base_username = "".join(ch for ch in raw_name if ch.isalnum() or ch in "_-")
         if len(base_username) < 3:
@@ -983,13 +994,13 @@ def google_auth(request: GoogleAuthRequest, db: MongoStore = Depends(get_db)):
             email=clean_email,
             is_verified=True,
             email_verified=True,
+            welcome_email_sent=True,
             hashed_password=hash_password(secrets.token_urlsafe(16)),
             role="user"
         )
         db.insert(user)
         logger.info(f"New user registered via Gmail Authorization: {user.username} ({clean_email})")
         try:
-            import threading
             threading.Thread(
                 target=send_welcome_email,
                 args=(user.email, user.username),
@@ -1008,7 +1019,7 @@ def google_auth(request: GoogleAuthRequest, db: MongoStore = Depends(get_db)):
 
     return AuthResponse(
         status="success",
-        message="Gmail authorization successful. Welcome to SafeBite!",
+        message="Gmail authorization successful. Welcome to SafeBite!" if is_new_google_user else "Welcome back to SafeBite!",
         username=user.username,
         email=user.email,
         role=user.role,
@@ -1047,11 +1058,21 @@ def send_welcome_endpoint(
         raise HTTPException(status_code=429, detail="Welcome email rate limit exceeded. Please try again later.")
 
     user = db.find_one(User, {"email": target_email})
+    if user and getattr(user, "welcome_email_sent", False) and current_user.role != "admin":
+        return {
+            "status": "skipped",
+            "message": "Welcome email is only sent once to new users."
+        }
+
     target_username = request.username or (user.username if user else current_user.username)
 
     success, err = send_welcome_email(to_email=target_email, username=target_username)
     if not success and not (os.getenv("TESTING", "").lower() in ("1", "true")):
         raise HTTPException(status_code=500, detail="Failed to send welcome email.")
+
+    if user and not getattr(user, "welcome_email_sent", False):
+        user.welcome_email_sent = True
+        db.update(user)
 
     return {
         "status": "success",
@@ -3181,6 +3202,48 @@ def get_admin_history(
 # SafeBite Premium Subscription (Google Play Billing Server Verification)
 # ============================================================================
 
+def _format_plan_name(product_id: Optional[str]) -> str:
+    pid = (product_id or "").lower()
+    if "year" in pid or "annual" in pid:
+        return "SafeBite Premium Yearly"
+    if "month" in pid:
+        return "SafeBite Premium Monthly"
+    return "SafeBite Premium"
+
+
+def _dispatch_subscription_congrats_email(
+    user: User,
+    plan_name: str,
+    expiry_value: Any = None,
+) -> None:
+    """Dispatches subscription congratulation email in a daemon thread if user has a valid email."""
+    user_email = (getattr(user, "email", None) or "").strip().lower()
+    if not user_email or not is_valid_email_format(user_email):
+        return
+
+    expiry_str: Optional[str] = None
+    if isinstance(expiry_value, datetime.datetime):
+        expiry_str = expiry_value.strftime("%d %b %Y")
+    elif isinstance(expiry_value, str) and expiry_value.strip():
+        try:
+            expiry_str = datetime.datetime.fromisoformat(expiry_value.replace("Z", "+00:00")).strftime("%d %b %Y")
+        except Exception:
+            expiry_str = expiry_value[:10]
+
+    try:
+        threading.Thread(
+            target=send_subscription_congrats_email,
+            kwargs={
+                "to_email": user_email,
+                "username": user.username,
+                "plan_name": plan_name,
+                "expiry_str": expiry_str,
+            },
+            daemon=True,
+        ).start()
+    except Exception as ex:
+        logger.warning("Failed to trigger subscription congrats email thread: %s", ex)
+
 @app.post("/api/subscription/verify", response_model=SubscriptionStatusResponse, tags=["Monetization"])
 def verify_subscription(
     request: VerifySubscriptionRequest,
@@ -3232,6 +3295,11 @@ def verify_subscription(
 
     # Upsert user subscription
     user_existing = db.find_one(Subscription, {"user_id": current_user.id})
+    should_send_congrats = (
+        user_existing is None
+        or getattr(user_existing, "last_congrats_token_hash", None) != token_hash
+        or user_existing.status != "ACTIVE"
+    )
     if user_existing:
         user_existing.product_id = request.product_id
         user_existing.purchase_token_hash = token_hash
@@ -3240,6 +3308,8 @@ def verify_subscription(
         user_existing.expiry_time = expiry_dt
         user_existing.auto_renewing = auto_renew
         user_existing.last_checked_at = now
+        if should_send_congrats:
+            user_existing.last_congrats_token_hash = token_hash
         db.update(user_existing)
     else:
         new_sub = Subscription(
@@ -3252,7 +3322,8 @@ def verify_subscription(
             expiry_time=expiry_dt,
             auto_renewing=auto_renew,
             verified_at=now,
-            last_checked_at=now
+            last_checked_at=now,
+            last_congrats_token_hash=token_hash,
         )
         db.insert(new_sub)
 
@@ -3262,6 +3333,13 @@ def verify_subscription(
         subscription_id=request.product_id,
         purchase_token=request.purchase_token
     )
+
+    if should_send_congrats:
+        _dispatch_subscription_congrats_email(
+            current_user,
+            plan_name=_format_plan_name(request.product_id),
+            expiry_value=expiry_dt,
+        )
 
     logger.info("Successfully granted SafeBite Premium to user %s (order: %s)", current_user.username, order_id)
 
@@ -3312,6 +3390,11 @@ def redeem_coupon(
     """
     try:
         result = redeem_coupon_for_user(request.code, current_user, db)
+        _dispatch_subscription_congrats_email(
+            current_user,
+            plan_name=f"SafeBite Premium ({request.code.strip().upper()} Pass)",
+            expiry_value=result.get("premium_until"),
+        )
         return JSONResponse(status_code=200, content=result)
     except HTTPException as he:
         error_info = he.detail if isinstance(he.detail, dict) else {"error_code": "ERROR", "message": str(he.detail)}

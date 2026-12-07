@@ -632,3 +632,186 @@ def send_welcome_email(
     except Exception as ex:
         logger.error("Exception during welcome email dispatch to %s: %s", mask_email(clean_target), type(ex).__name__)
         return False, GENERIC_SEND_ERROR
+
+
+def get_subscription_congrats_email_text(
+    display_name: Optional[str] = None,
+    plan_name: str = "SafeBite Premium",
+    expiry_str: Optional[str] = None,
+    language: str = "en",
+) -> str:
+    """Plain-text congratulation email sent when a user activates SafeBite Premium."""
+    is_hindi = (language or "").strip().lower() == "hi"
+    plan_line = f"{plan_name}" + (f" (Active until {expiry_str})" if expiry_str else "")
+
+    if is_hindi:
+        greeting = f"नमस्ते {display_name}," if display_name else "नमस्ते,"
+        return f"""{greeting}
+
+बधाई हो! आपका {plan_line} अब सक्रिय है।
+
+अब आपको मिलते हैं सभी प्रीमियम लाभ:
+1. 100% विज्ञापन-मुक्त (Ad-Free) अनुभव।
+2. अनलिमिटेड NutriCoach AI चैट और पर्सनल डाइट सलाह।
+3. साप्ताहिक हेल्थ रिपोर्ट्स और PDF एक्सपोर्ट।
+4. प्राथमिकता वाले स्मार्ट फ़ूड और एलर्जी अलर्ट।
+
+SafeBite खोलें: {APP_URL}
+
+SafeBite का उपयोग करने के लिए धन्यवाद!
+
+---
+SafeBite केवल सामान्य पोषण जानकारी के लिए है और यह चिकित्सीय सलाह नहीं है।
+गोपनीयता नीति: {APP_URL}/privacy.html
+नियम एवं शर्तें: {APP_URL}/terms.html
+सहायता: support@safebita.me
+"""
+
+    greeting = f"Congratulations, {display_name}!" if display_name else "Congratulations!"
+    return f"""{greeting}
+
+Your {plan_line} subscription is now active!
+
+What's unlocked for you:
+1. 100% Ad-Free scanning and browsing experience.
+2. Unlimited NutriCoach AI chat and personalized nutrition guidance.
+3. Weekly nutrition & health reports with PDF export.
+4. Priority smart ingredient, sugar, and allergen alerts.
+
+Open SafeBite: {APP_URL}
+
+Thank you for upgrading to SafeBite Premium!
+
+---
+SafeBite is for general nutrition information and is not medical advice.
+Privacy Policy: {APP_URL}/privacy.html
+Terms of Use: {APP_URL}/terms.html
+Support: support@safebita.me
+"""
+
+
+def get_subscription_congrats_email_html(
+    display_name: Optional[str] = None,
+    plan_name: str = "SafeBite Premium",
+    expiry_str: Optional[str] = None,
+    language: str = "en",
+) -> str:
+    """HTML congratulation email sent after taking a SafeBite Premium subscription."""
+    is_hindi = (language or "").strip().lower() == "hi"
+    safe_plan = plan_name or "SafeBite Premium"
+
+    if is_hindi:
+        badge_text = "प्रीमियम सक्रिय"
+        headline = f"बधाई हो{f', {display_name}' if display_name else ''}!"
+        sub = f"आपका <strong>{safe_plan}</strong> सब्सक्रिप्शन अब सक्रिय है।"
+        expiry_label = f"वैधता: <strong>{expiry_str}</strong>" if expiry_str else "सभी प्रीमियम सुविधाएँ अनलॉक हो गई हैं।"
+        perk1 = "<strong>100% Ad-Free अनुभव:</strong> बिना किसी विज्ञापन के फ़ूड स्कैन करें।"
+        perk2 = "<strong>अनलिमिटेड NutriCoach AI:</strong> 24/7 पर्सनल डाइट और एलर्जी सलाह।"
+        perk3 = "<strong>साप्ताहिक हेल्थ रिपोर्ट:</strong> डिटेल न्यूट्रिशन चार्ट और PDF एक्सपोर्ट।"
+        cta_text = "SafeBite Premium शुरू करें"
+        disclaimer = "SafeBite केवल सामान्य पोषण जानकारी के लिए है और यह चिकित्सीय सलाह नहीं है।"
+        privacy_text = "गोपनीयता नीति"
+        terms_text = "नियम एवं शर्तें"
+    else:
+        badge_text = "PREMIUM ACTIVE"
+        headline = f"Congratulations{f', {display_name}' if display_name else ''}!"
+        sub = f"Your <strong>{safe_plan}</strong> subscription is now active."
+        expiry_label = f"Valid until: <strong>{expiry_str}</strong>" if expiry_str else "All SafeBite Premium benefits are now unlocked."
+        perk1 = "<strong>100% Ad-Free Experience:</strong> Scan labels, barcodes, and dishes with zero interruptions."
+        perk2 = "<strong>Unlimited NutriCoach AI:</strong> Get personalized diabetes, allergy, and nutrition guidance 24/7."
+        perk3 = "<strong>Weekly Health Reports:</strong> Detailed macro insights and PDF exports whenever you need them."
+        cta_text = "Enjoy SafeBite Premium"
+        disclaimer = "SafeBite is for general nutrition information and is not medical advice."
+        privacy_text = "Privacy Policy"
+        terms_text = "Terms of Use"
+
+    return f"""<!DOCTYPE html>
+<html lang="{ 'hi' if is_hindi else 'en' }">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Congratulations - SafeBite Premium</title>
+</head>
+<body style="margin:0;padding:24px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;background-color:#0F172A;color:#F8FAFC;">
+  <div style="max-width:600px;margin:0 auto;background:#1E293B;border-radius:14px;border:1px solid #334155;padding:32px;box-sizing:border-box;">
+    <div style="display:inline-block;background:#064E3B;color:#34D399;border:1px solid #10B981;border-radius:999px;padding:4px 12px;font-size:11px;font-weight:800;letter-spacing:0.6px;margin-bottom:14px;">
+      {badge_text}
+    </div>
+    <div style="font-size:24px;font-weight:800;color:#F8FAFC;margin-bottom:8px;">
+      {headline}
+    </div>
+    <div style="font-size:15px;color:#CBD5E1;line-height:1.6;margin-bottom:12px;">
+      {sub}
+    </div>
+    <div style="font-size:13px;color:#34D399;margin-bottom:20px;">
+      {expiry_label}
+    </div>
+
+    <div style="background:#0F172A;border:1px solid #334155;border-radius:10px;padding:20px;margin:20px 0;">
+      <div style="font-size:14px;color:#CBD5E1;line-height:1.8;">
+        1. {perk1}<br>
+        2. {perk2}<br>
+        3. {perk3}
+      </div>
+    </div>
+
+    <div style="text-align:center;margin:28px 0;">
+      <a href="{APP_URL}" style="display:inline-block;background:#10B981;color:#FFFFFF;text-decoration:none;padding:12px 28px;border-radius:8px;font-weight:700;font-size:14px;" target="_blank">
+        {cta_text} &rarr;
+      </a>
+    </div>
+
+    <div style="border-top:1px solid #334155;padding-top:20px;font-size:12px;color:#64748B;line-height:1.6;">
+      {disclaimer}<br><br>
+      <a href="{APP_URL}/privacy.html" style="color:#10B981;text-decoration:none;">{privacy_text}</a> &bull;
+      <a href="{APP_URL}/terms.html" style="color:#10B981;text-decoration:none;">{terms_text}</a> &bull;
+      <a href="mailto:support@safebita.me" style="color:#10B981;text-decoration:none;">support@safebita.me</a>
+    </div>
+  </div>
+</body>
+</html>
+"""
+
+
+def send_subscription_congrats_email(
+    to_email: str,
+    username: Optional[str] = None,
+    plan_name: str = "SafeBite Premium",
+    expiry_str: Optional[str] = None,
+    language: str = "en",
+    provider: Optional[EmailProvider] = None,
+) -> Tuple[bool, Optional[str]]:
+    """Send congratulation email after a user activates SafeBite Premium."""
+    clean_target = normalize_email(to_email)
+    if not is_valid_email_format(clean_target):
+        return False, "Invalid email address format."
+
+    real_display_name = clean_display_name(username)
+    subject = "Congratulations! Your SafeBite Premium is Active"
+    plain_text = get_subscription_congrats_email_text(
+        real_display_name, plan_name=plan_name, expiry_str=expiry_str, language=language
+    )
+    html_content = get_subscription_congrats_email_html(
+        real_display_name, plan_name=plan_name, expiry_str=expiry_str, language=language
+    )
+
+    active_provider = provider or get_email_provider()
+    try:
+        ok, _ = active_provider.send(
+            to_email=clean_target,
+            subject=subject,
+            html_content=html_content,
+            plain_text=plain_text,
+            from_header=EMAIL_FROM,
+            reply_to=EMAIL_REPLY_TO,
+        )
+        if ok:
+            return True, None
+        return False, GENERIC_SEND_ERROR
+    except Exception as ex:
+        logger.error(
+            "Exception during subscription congrats email dispatch to %s: %s",
+            mask_email(clean_target),
+            type(ex).__name__,
+        )
+        return False, GENERIC_SEND_ERROR
