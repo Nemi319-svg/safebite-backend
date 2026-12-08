@@ -1043,7 +1043,8 @@ def preview_welcome_email(username: Optional[str] = "Health Champion"):
     """
     Renders the SafeBite Welcome Email HTML page for direct browser/webview preview.
     """
-    return HTMLResponse(content=get_welcome_email_html(username=username))
+    from email_service import clean_display_name
+    return HTMLResponse(content=get_welcome_email_html(display_name=clean_display_name(username)))
 
 @app.post("/auth/send-welcome", tags=["Auth"])
 def send_welcome_endpoint(
