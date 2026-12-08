@@ -2329,6 +2329,8 @@ def analyze_barcode(barcode: str):
                                 score, classification = 88.0, "Healthy"
                             elif is_tea:
                                 score, classification = 90.0, "Healthy"
+                            elif is_nutr_missing:
+                                score, classification = 0.0, "Incomplete data"
 
                             alts = get_healthier_alternatives(
                                 product_name=name,
