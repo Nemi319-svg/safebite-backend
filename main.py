@@ -741,12 +741,22 @@ def _handle_verify_email(email: str, code: str, db: MongoStore) -> VerifyEmailRe
         )
 
     # Send welcome email only for a genuinely new user verified for the first time
-    should_send_welcome = (not user.email_verified) and (not getattr(user, "welcome_email_sent", False))
+    is_existing_verified = bool(
+        user.is_verified or user.email_verified or getattr(user, "welcome_email_sent", False)
+    )
+    has_existing_activity = False
+    if not is_existing_verified and user.id:
+        has_existing_activity = (
+            db.count(Scan, {"user_id": user.id}) > 0
+            or db.count(Subscription, {"user_id": user.id}) > 0
+            or db.count(CouponRedemption, {"user_id": user.id}) > 0
+        )
+    should_send_welcome = (not is_existing_verified) and (not has_existing_activity)
 
     # Mark as verified and invalidate code
     user.is_verified = True
     user.email_verified = True
-    if should_send_welcome:
+    if should_send_welcome or is_existing_verified or has_existing_activity:
         user.welcome_email_sent = True
     user.verification_code_hash = None
     user.verification_expires_at = None
